@@ -21,7 +21,7 @@ function BankTransferReceiptGate() {
   const linkedOrders = useRef(new Set());
 
   useEffect(() => {
-    const interceptCheckout = (event) => {
+    const interceptCheckout = async (event) => {
       const form = event.target;
       if (!(form instanceof HTMLFormElement) || !form.matches('.cart-page-checkout')) return;
       if (form.querySelector('input[name="payment_method"]:checked')?.value !== 'bank_transfer') return;
@@ -29,13 +29,24 @@ function BankTransferReceiptGate() {
         bypassNextSubmit.current = false;
         return;
       }
+      if (!supabase) return;
 
       event.preventDefault();
       event.stopImmediatePropagation();
       formRef.current = form;
       setFile(null);
       setError('');
-      setDialog('receipt');
+
+      try {
+        const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+        if (sessionError || !sessionData?.session?.access_token || !sessionData.session.user) {
+          window.location.assign('/account');
+          return;
+        }
+        setDialog('receipt');
+      } catch {
+        window.location.assign('/account');
+      }
     };
 
     document.addEventListener('submit', interceptCheckout, true);
@@ -105,7 +116,10 @@ function BankTransferReceiptGate() {
     try {
       const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
       const user = sessionData?.session?.user;
-      if (sessionError || !user) throw new Error('Sign in again before uploading your receipt.');
+      if (sessionError || !sessionData?.session?.access_token || !user) {
+        window.location.assign('/account');
+        return;
+      }
 
       const extension = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
       const path = `${user.id}/${crypto.randomUUID()}.${extension}`;
