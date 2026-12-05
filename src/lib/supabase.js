@@ -13,10 +13,20 @@ export const isSupabaseConfigured = Boolean(primaryUrl && primaryAnonKey);
 
 const isReadRequest = (request) => ['GET', 'HEAD'].includes(request.method.toUpperCase());
 const shouldFailOver = (response) => [502, 503, 504].includes(response.status);
-const requestSignalWithTimeout = (request, timeoutMs) => AbortSignal.any([
-  request.signal,
-  AbortSignal.timeout(timeoutMs),
-]);
+const fetchWithTimeout = async (input, init, sourceSignal, timeoutMs) => {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const abortFromSource = () => controller.abort();
+  if (sourceSignal.aborted) abortFromSource();
+  else sourceSignal.addEventListener('abort', abortFromSource, { once: true });
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+    sourceSignal.removeEventListener('abort', abortFromSource);
+  }
+};
 
 // Fail over reads only. Retrying writes against a different, unsynchronized
 // project could duplicate or split orders, carts, and other customer data.
@@ -28,11 +38,11 @@ const fetchWithReadFailover = async (input, init) => {
     && isReadRequest(request),
   );
   if (!canFailOver) {
-    return fetch(request, { signal: requestSignalWithTimeout(request, 6000) });
+    return fetchWithTimeout(request, {}, request.signal, 6000);
   }
 
   try {
-    const primaryResponse = await fetch(request, { signal: requestSignalWithTimeout(request, 6000) });
+    const primaryResponse = await fetchWithTimeout(request, {}, request.signal, 6000);
     if (!shouldFailOver(primaryResponse)) return primaryResponse;
   } catch (error) {
     // Do not turn an intentional cancellation into a request against the backup.
@@ -55,11 +65,10 @@ const fetchWithReadFailover = async (input, init) => {
     headers.set('authorization', `Bearer ${fallbackAnonKey}`);
   }
 
-  return fetch(backupUrl, {
+  return fetchWithTimeout(backupUrl, {
     method: request.method,
     headers,
-    signal: requestSignalWithTimeout(request, 8000),
-  });
+  }, request.signal, 8000);
 };
 
 export const supabase = isSupabaseConfigured
