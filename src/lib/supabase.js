@@ -1,7 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 
-// Keep the self-hosted project as the primary. The legacy VITE_SUPABASE_*
-// names remain supported so existing deployments continue to work.
+// The self-hosted project is the primary. Keep the existing VITE_SUPABASE_*
+// names as a backwards-compatible primary configuration.
 const primaryUrl = import.meta.env.VITE_SELF_HOSTED_SUPABASE_URL
   || import.meta.env.VITE_SUPABASE_URL;
 const primaryAnonKey = import.meta.env.VITE_SELF_HOSTED_SUPABASE_ANON_KEY
@@ -14,9 +14,8 @@ export const isSupabaseConfigured = Boolean(primaryUrl && primaryAnonKey);
 const isReadRequest = (request) => ['GET', 'HEAD'].includes(request.method.toUpperCase());
 const shouldFailOver = (response) => [502, 503, 504].includes(response.status);
 
-// Fall back only for reads. Automatically retrying writes against a second
-// project can create divergent orders, carts, or settings if the databases are
-// not synchronously replicated. A read-only fallback fails closed for writes.
+// Fail over reads only. Retrying writes against a different, unsynchronized
+// project could duplicate or split orders, carts, and other customer data.
 const fetchWithReadFailover = async (input, init) => {
   const request = input instanceof Request ? input : new Request(input, init);
   const canFailOver = Boolean(
@@ -26,13 +25,14 @@ const fetchWithReadFailover = async (input, init) => {
   );
   if (!canFailOver) return fetch(request);
 
-  let primaryResponse;
   try {
-    primaryResponse = await fetch(request, { signal: AbortSignal.timeout(6000) });
+    const primaryResponse = await fetch(request, { signal: AbortSignal.timeout(6000) });
     if (!shouldFailOver(primaryResponse)) return primaryResponse;
   } catch (error) {
-    // Network failures and the primary timeout are eligible for read failover.
-    if (error?.name !== 'AbortError' && error?.name !== 'TimeoutError' && error instanceof TypeError === false) {
+    // Do not turn an intentional cancellation into a request against the backup.
+    if (request.signal.aborted) throw error;
+    // Network errors and the primary timeout should try the hosted read backup.
+    if (!(error instanceof TypeError) && error?.name !== 'AbortError' && error?.name !== 'TimeoutError') {
       throw error;
     }
   }
@@ -42,13 +42,17 @@ const fetchWithReadFailover = async (input, init) => {
   const backupUrl = new URL(`${originalUrl.pathname}${originalUrl.search}`, backupBaseUrl);
   const headers = new Headers(request.headers);
   headers.set('apikey', fallbackAnonKey);
+  // Public reads normally carry the primary anon key as Authorization too.
+  // Replace that key for the backup, but never pretend a primary user's JWT is
+  // valid for a separate hosted Supabase project's Auth/users.
+  if (headers.get('authorization') === `Bearer ${primaryAnonKey}`) {
+    headers.set('authorization', `Bearer ${fallbackAnonKey}`);
+  }
 
-  // Supabase's auth user endpoint and PostgREST reads use GET/HEAD, so the
-  // current session bearer token is retained while the project API key changes.
   return fetch(backupUrl, {
     method: request.method,
     headers,
-    signal: request.signal,
+    signal: AbortSignal.timeout(8000),
   });
 };
 
