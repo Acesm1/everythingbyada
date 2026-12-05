@@ -13,6 +13,10 @@ export const isSupabaseConfigured = Boolean(primaryUrl && primaryAnonKey);
 
 const isReadRequest = (request) => ['GET', 'HEAD'].includes(request.method.toUpperCase());
 const shouldFailOver = (response) => [502, 503, 504].includes(response.status);
+const requestSignalWithTimeout = (request, timeoutMs) => AbortSignal.any([
+  request.signal,
+  AbortSignal.timeout(timeoutMs),
+]);
 
 // Fail over reads only. Retrying writes against a different, unsynchronized
 // project could duplicate or split orders, carts, and other customer data.
@@ -23,10 +27,12 @@ const fetchWithReadFailover = async (input, init) => {
     && fallbackUrl.replace(/\/$/, '') !== primaryUrl.replace(/\/$/, '')
     && isReadRequest(request),
   );
-  if (!canFailOver) return fetch(request);
+  if (!canFailOver) {
+    return fetch(request, { signal: requestSignalWithTimeout(request, 6000) });
+  }
 
   try {
-    const primaryResponse = await fetch(request, { signal: AbortSignal.timeout(6000) });
+    const primaryResponse = await fetch(request, { signal: requestSignalWithTimeout(request, 6000) });
     if (!shouldFailOver(primaryResponse)) return primaryResponse;
   } catch (error) {
     // Do not turn an intentional cancellation into a request against the backup.
@@ -52,7 +58,7 @@ const fetchWithReadFailover = async (input, init) => {
   return fetch(backupUrl, {
     method: request.method,
     headers,
-    signal: AbortSignal.timeout(8000),
+    signal: requestSignalWithTimeout(request, 8000),
   });
 };
 
