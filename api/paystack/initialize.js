@@ -22,6 +22,9 @@ const readDelivery = (input) => {
     || !delivery.state || delivery.state.length > 100 || delivery.postal_code.length > 20 || delivery.notes.length > 500) return null;
   return delivery;
 };
+const isEmail = (value) => typeof value === 'string'
+  && value.length <= 320
+  && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed.' });
@@ -31,22 +34,28 @@ export default async function handler(req, res) {
   const supabaseAnonKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY;
   const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
   const siteUrl = process.env.PUBLIC_SITE_URL;
-  if (!token) return json(res, 401, { error: 'Sign in to continue to checkout.' });
   if (!supabaseUrl || !supabaseAnonKey || !paystackSecret || !siteUrl) {
     return json(res, 500, { error: 'Payment is not configured. Please contact the store.' });
   }
 
   const delivery = readDelivery(req.body?.delivery);
   if (!delivery) return json(res, 400, { error: 'Enter a valid recipient name, phone number, street address, city, and state.' });
+  let email = String(req.body?.email || '').trim().toLowerCase();
+  let userId = null;
+  if (!token && !isEmail(email)) return json(res, 400, { error: 'Enter a valid email address for your guest order.' });
 
   try {
-    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data: authData, error: authError } = await supabase.auth.getUser(token);
-    const user = authData?.user;
-    if (authError || !user?.id || !user.email) return json(res, 401, { error: 'Your session expired. Sign in again.' });
+    if (token) {
+      const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+        global: { headers: { Authorization: `Bearer ${token}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: authData, error: authError } = await supabase.auth.getUser(token);
+      const user = authData?.user;
+      if (authError || !user?.id || !user.email) return json(res, 401, { error: 'Your session expired. Sign in again.' });
+      userId = user.id;
+      email = user.email.toLowerCase();
+    }
 
     const submittedItems = req.body?.items;
     if (!Array.isArray(submittedItems) || submittedItems.length < 1 || submittedItems.length > 50) {
@@ -59,7 +68,9 @@ export default async function handler(req, res) {
       if (!/^\d+$/.test(id) || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 99) {
         return json(res, 400, { error: 'One or more cart items are invalid.' });
       }
-      quantities.set(id, (quantities.get(id) || 0) + quantity);
+      const totalQuantity = (quantities.get(id) || 0) + quantity;
+      if (totalQuantity > 99) return json(res, 400, { error: 'A cart item quantity exceeds the limit.' });
+      quantities.set(id, totalQuantity);
     }
     const ids = [...quantities.keys()];
     const { data: products, error: productError } = await supabase
@@ -84,11 +95,15 @@ export default async function handler(req, res) {
       method: 'POST',
       headers: { Authorization: `Bearer ${paystackSecret}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        email: user.email,
+        email,
         amount: amountKobo,
         currency: 'NGN',
         callback_url: callbackUrl,
-        metadata: { user_id: user.id, items, delivery },
+        metadata: {
+          ...(userId ? { user_id: userId } : { is_guest_order: true, guest_email: email }),
+          items,
+          delivery,
+        },
       }),
     });
     const result = await paystackResponse.json();

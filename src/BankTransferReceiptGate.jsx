@@ -87,8 +87,8 @@ function BankTransferReceiptGate() {
       setError('Please choose your payment receipt image before continuing.');
       return;
     }
-    if (!file.type.startsWith('image/')) {
-      setError('Choose an image file for your receipt.');
+    if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type)) {
+      setError('Choose a JPEG, PNG, WebP, or GIF receipt image.');
       return;
     }
     if (file.size > MAX_RECEIPT_SIZE) {
@@ -105,7 +105,14 @@ function BankTransferReceiptGate() {
     try {
       const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
       const user = sessionData?.session?.user;
-      if (sessionError || !user) throw new Error('Sign in again before uploading your receipt.');
+      if (sessionError && user) throw new Error(`Could not check your sign-in status: ${sessionError.message}`);
+      if (!user) {
+        const form = formRef.current;
+        if (!form?.isConnected) throw new Error('Checkout form is no longer available. Please retry checkout.');
+        setDialog(null);
+        window.dispatchEvent(new CustomEvent('guest-bank-transfer-checkout', { detail: { file } }));
+        return;
+      }
 
       const extension = file.name.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
       const path = `${user.id}/${crypto.randomUUID()}.${extension}`;

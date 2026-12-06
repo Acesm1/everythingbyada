@@ -17,6 +17,7 @@ const whatsappLink = 'https://wa.me/2349068192327';
 function CartPage() {
   const [cart, setCart] = useState([]);
   const [delivery, setDelivery] = useState(initialDelivery);
+  const [customerEmail, setCustomerEmail] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('paystack');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -43,7 +44,10 @@ function CartPage() {
       const { data, error } = await supabase.auth.getSession();
       if (!alive) return;
       if (error) {
-        setMessage(`Could not check your cart session: ${error.message}`);
+        ownerId = '';
+        setCartOwnerId('');
+        setCart(readCartCache());
+        setMessage(`Could not check your account session: ${error.message} Guest checkout is still available.`);
         setCartLoading(false);
         return;
       }
@@ -55,6 +59,7 @@ function CartPage() {
         setCartLoading(false);
         return;
       }
+      setCustomerEmail(user.email || '');
       const userCart = await loadUserCart(supabase, user.id);
       if (!alive) return;
       writeCartCache(user.id, userCart);
@@ -109,6 +114,72 @@ function CartPage() {
     });
   };
 
+  useEffect(() => {
+    const handleGuestBankTransfer = async (event) => {
+      const file = event.detail?.file;
+      if (!file || busy) return;
+      if (!cart.length) return setMessage('Your cart is empty. Add products before checkout.');
+      if (!customerEmail.trim()) return setMessage('Enter an email address before placing your guest order.');
+      setBusy(true);
+      setMessage('');
+      setOrderMessage('');
+      let orderId = '';
+      try {
+        const response = await fetch('/api/guest-bank-transfer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: customerEmail,
+            receipt_type: file.type,
+            items: cart.map((item) => ({ product_id: item.id, quantity: Number(item.qty) })),
+            delivery,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.order_id || !result.receipt_path || !result.upload_token) {
+          throw new Error(result.error || 'Could not place your guest order.');
+        }
+        orderId = result.order_id;
+        const { error: uploadError } = await supabase.storage.from('order-receipts')
+          .uploadToSignedUrl(result.receipt_path, result.upload_token, file, { contentType: file.type, upsert: false });
+        if (uploadError) throw new Error(`Receipt upload failed: ${uploadError.message}`);
+
+        const attachResponse = await fetch('/api/guest-bank-transfer/attach-receipt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            order_id: orderId,
+            email: customerEmail,
+            receipt_path: result.receipt_path,
+            receipt_signature: result.receipt_signature,
+          }),
+        });
+        const attached = await attachResponse.json();
+        if (!attachResponse.ok) throw new Error(attached.error || 'Could not attach the receipt to your order.');
+
+        writeCartCache('', []);
+        publishCartUpdate('', []);
+        setCart([]);
+        setPendingOrderId(orderId);
+        setShowWhatsAppPopup(true);
+        setOrderMessage(`Your guest order ${orderId} has been placed. The store will confirm your bank transfer once it is received.`);
+      } catch (error) {
+        if (orderId) {
+          writeCartCache('', []);
+          publishCartUpdate('', []);
+          setCart([]);
+          setOrderMessage(`Guest order ${orderId} was created, but its receipt could not be attached: ${error.message} Contact the store and provide this order reference.`);
+        } else {
+          setMessage(error.message || 'Could not place your guest order. Please try again.');
+        }
+      } finally {
+        setBusy(false);
+      }
+    };
+    window.addEventListener('guest-bank-transfer-checkout', handleGuestBankTransfer);
+    return () => window.removeEventListener('guest-bank-transfer-checkout', handleGuestBankTransfer);
+  }, [busy, cart, customerEmail, delivery]);
+
   const submitOrder = async (event) => {
     event.preventDefault();
     setMessage('');
@@ -119,9 +190,11 @@ function CartPage() {
     const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
     const session = sessionData?.session;
     const user = session?.user;
-    if (sessionError || !session?.access_token || !user) {
-      window.location.href = '/account';
-      return;
+    if (sessionError && user) return setMessage(`Could not check your sign-in status: ${sessionError.message}`);
+    const email = user?.email || customerEmail.trim().toLowerCase();
+    if (!email) return setMessage('Enter an email address before placing your guest order.');
+    if (paymentMethod === 'bank_transfer' && !user) {
+      return setMessage('Upload your transfer receipt in the secure guest checkout prompt to continue.');
     }
 
     setBusy(true);
@@ -134,7 +207,7 @@ function CartPage() {
           id: orderId,
           user_id: user.id,
           customer_name: delivery.full_name,
-          customer_email: user.email,
+          customer_email: email,
           total,
           status: 'Awaiting bank transfer',
           items,
@@ -164,8 +237,11 @@ function CartPage() {
 
       const response = await fetch('/api/paystack/initialize', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: items.map(({ product_id, quantity }) => ({ product_id, quantity })), delivery }),
+        headers: {
+          ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email, items: items.map(({ product_id, quantity }) => ({ product_id, quantity })), delivery }),
       });
       const result = await response.json();
       if (!response.ok || !result.authorization_url) throw new Error(result.error || 'Could not start secure checkout.');
@@ -255,6 +331,9 @@ function CartPage() {
           </section>
           <form className="cart-page-checkout" onSubmit={submitOrder}>
             <span className="mini-label">Secure checkout</span><h2>Delivery details</h2><p className="cart-page-subheading">Tell us where to deliver your order.</p>
+            <label className="cart-checkout-field">Email address
+              <input name="email" type="email" required autoComplete="email" value={customerEmail} onChange={(event) => setCustomerEmail(event.target.value)} style={fieldStyle} />
+            </label>
             {field('Recipient full name', 'full_name', 'text', 'name')}
             {field('Phone number', 'phone', 'tel', 'tel')}
             {field('Street address', 'address', 'text', 'shipping address-line1')}

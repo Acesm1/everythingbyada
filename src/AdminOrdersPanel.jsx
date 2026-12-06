@@ -71,7 +71,7 @@ function AdminOrdersPanel() {
     setLoading(true);
     setError('');
     const { data, error: queryError } = await supabase.from('orders')
-      .select('id,user_id,customer_name,customer_email,total,status,items,created_at,payment_reference,receipt_path,delivery_full_name,delivery_phone,delivery_address,delivery_city,delivery_state,delivery_postal_code,delivery_notes')
+      .select('id,user_id,is_guest,customer_name,customer_email,total,status,items,created_at,payment_reference,receipt_path,delivery_full_name,delivery_phone,delivery_address,delivery_city,delivery_state,delivery_postal_code,delivery_notes')
       .order('created_at', { ascending: false });
     if (queryError) setError(`Could not load orders: ${queryError.message}`);
     else setOrders(data || []);
@@ -129,7 +129,7 @@ function AdminOrdersPanel() {
         return (
           <article className="order-row" key={order.id} style={{ display: 'block', marginBottom: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-              <strong>Order {order.id}</strong><span>{order.status || 'Pending'}</span>
+              <strong>Order {order.id}</strong><span>{order.status || 'Pending'}{order.is_guest && <strong className="guest-order-badge">Guest order</strong>}</span>
             </div>
             <p>{order.created_at ? new Date(order.created_at).toLocaleString() : 'Date unavailable'} · {formatPrice(order.total)}</p>
             <div><strong>Customer</strong><p>{order.delivery_full_name || order.customer_name || 'Name unavailable'}{order.customer_email ? ` · ${order.customer_email}` : ''}{order.delivery_phone ? ` · ${order.delivery_phone}` : ''}</p></div>

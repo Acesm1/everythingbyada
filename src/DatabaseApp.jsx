@@ -406,7 +406,7 @@ export default function DatabaseApp() {
     let alive = true;
     setOrdersLoading(true);
     supabase.from('orders')
-      .select('id,user_id,customer_name,customer_email,total,status,items,created_at,payment_reference,delivery_full_name,delivery_phone,delivery_address,delivery_city,delivery_state,delivery_postal_code,delivery_notes')
+      .select('id,user_id,is_guest,customer_name,customer_email,total,status,items,created_at,payment_reference,delivery_full_name,delivery_phone,delivery_address,delivery_city,delivery_state,delivery_postal_code,delivery_notes')
       .order('created_at', { ascending: false })
       .then(({ data, error }) => {
         if (!alive) return;
@@ -717,13 +717,9 @@ export default function DatabaseApp() {
     setMessage(`Order marked as ${nextStatus}.`);
   };
 
-  const placeOrder = async () => {
-    if (!user) { navigate('/account'); setMessage('Sign in before placing an order.'); return; }
+  const placeOrder = () => {
     if (!cart.length) return;
-    setBusy(true);
-    const items = cart.map(({ id, name, price, qty }) => ({ product_id: id, name, price, quantity: qty }));
-    const { error } = await supabase.from('orders').insert({ id: crypto.randomUUID(), user_id: user.id, customer_name: user.user_metadata?.full_name || user.email, customer_email: user.email, total: subtotal, status: 'Pending', items });
-    setBusy(false); if (error) setMessage(`Could not place order: ${error.message}`); else { setCart([]); setMessage('Order recorded. Payment has not been processed.'); }
+    window.location.assign('/cart');
   };
 
   const logout = async () => { await supabase.auth.signOut(); setIsAdmin(false); navigate('/'); };
@@ -906,7 +902,7 @@ export default function DatabaseApp() {
               <div className="order-list">{orders.map((order) => (
                 <article className="order-row" key={order.id} style={{ display: 'block' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-                    <strong>Order {order.id}</strong><span>{order.status}</span>
+                    <strong>Order {order.id}</strong><span>{order.status}{order.is_guest && <strong className="guest-order-badge">Guest order</strong>}</span>
                   </div>
                   <p>{new Date(order.created_at).toLocaleString()} · {formatPrice(order.total)}</p>
                   <p>{order.customer_name || order.customer_email || 'Customer'} · {order.customer_email || 'No email'}</p>
@@ -1097,8 +1093,8 @@ export default function DatabaseApp() {
               )) : <p className="empty-cart">Your cart is waiting for something lovely.</p>}
               <div className="checkout-box">
                 <div className="checkout-row total"><span>Total</span><strong>{formatPrice(subtotal)}</strong></div>
-                <button className="primary-btn full-width" onClick={placeOrder} disabled={busy || !cart.length}>Place order</button>
-                <small>Payment is not processed on this site.</small>
+                <button className="primary-btn full-width" onClick={placeOrder} disabled={!cart.length}>Go to checkout</button>
+                <small>Choose guest or account checkout and your payment method.</small>
               </div>
             </aside>
           </div>

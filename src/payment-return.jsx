@@ -21,26 +21,25 @@ function PaymentReturn() {
         return;
       }
       const { data: sessionData } = await supabase.auth.getSession();
-      const session = sessionData.session;
+      const session = sessionData?.session;
       const token = session?.access_token;
-      if (!token || !session.user) {
-        if (alive) setState({ loading: false, error: 'Sign in to the same customer account to verify this payment.', orderId: '' });
-        return;
-      }
 
       try {
         const response = await fetch('/api/paystack/verify', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          headers: {
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            'Content-Type': 'application/json',
+          },
           body: JSON.stringify({ reference }),
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Payment could not be verified.');
         let cleanupError = '';
         try {
-          await saveUserCart(supabase, session.user.id, []);
-          writeCartCache(session.user.id, []);
-          publishCartUpdate(session.user.id, []);
+          if (session?.user?.id) await saveUserCart(supabase, session.user.id, []);
+          writeCartCache(session?.user?.id || '', []);
+          publishCartUpdate(session?.user?.id || '', []);
         } catch (error) {
           cleanupError = `Payment was confirmed, but we could not clear your saved cart: ${error.message}`;
         }

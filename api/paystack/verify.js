@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
+import { getSupabaseAdminClient } from '../../server/supabase-admin.js';
 
 const json = (res, status, body) => res.status(status).setHeader('Cache-Control', 'no-store').json(body);
 const getBearerToken = (req) => {
@@ -30,7 +32,6 @@ export default async function handler(req, res) {
   const supabaseUrl = process.env.SUPABASE_URL;
   const supabaseAnonKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY;
   const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
-  if (!token) return json(res, 401, { error: 'Sign in to verify your payment.' });
   if (!supabaseUrl || !supabaseAnonKey || !paystackSecret) {
     return json(res, 500, { error: 'Payment verification is not configured. Please contact the store.' });
   }
@@ -39,20 +40,6 @@ export default async function handler(req, res) {
   if (!/^[\w-]{1,100}$/.test(reference)) return json(res, 400, { error: 'Invalid payment reference.' });
 
   try {
-    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-      global: { headers: { Authorization: `Bearer ${token}` } },
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-    const { data: authData, error: authError } = await supabase.auth.getUser(token);
-    const user = authData?.user;
-    if (authError || !user?.id || !user.email) return json(res, 401, { error: 'Your session expired. Sign in again.' });
-
-    const { data: existingOrder, error: lookupError } = await supabase
-      .from('orders').select('id,payment_reference,total,status')
-      .eq('payment_reference', reference).maybeSingle();
-    if (lookupError) return json(res, 500, { error: 'Could not check the payment record.' });
-    if (existingOrder) return json(res, 200, { order_id: existingOrder.id, status: existingOrder.status, already_recorded: true });
-
     const verifyResponse = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
       headers: { Authorization: `Bearer ${paystackSecret}` },
     });
@@ -63,8 +50,35 @@ export default async function handler(req, res) {
     }
 
     const metadata = transaction.metadata || {};
-    if (metadata.user_id !== user.id || String(transaction.customer?.email || '').toLowerCase() !== user.email.toLowerCase()) {
-      return json(res, 403, { error: 'This payment does not match the signed-in customer.' });
+    const isGuestOrder = metadata.is_guest_order === true;
+    let orderClient;
+    let userId = null;
+    let customerEmail;
+    if (isGuestOrder) {
+      customerEmail = String(metadata.guest_email || '').trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)
+        || String(transaction.customer?.email || '').trim().toLowerCase() !== customerEmail) {
+        return json(res, 403, { error: 'This payment does not match the guest checkout email.' });
+      }
+      orderClient = getSupabaseAdminClient();
+      if (!orderClient) {
+        return json(res, 500, { error: 'Payment is confirmed, but guest order recording is not configured. Contact the store with your payment reference.' });
+      }
+    } else {
+      if (!token) return json(res, 401, { error: 'Sign in to the customer account used for this payment.' });
+      const userClient = createClient(supabaseUrl, supabaseAnonKey, {
+        global: { headers: { Authorization: `Bearer ${token}` } },
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const { data: authData, error: authError } = await userClient.auth.getUser(token);
+      const user = authData?.user;
+      if (authError || !user?.id || !user.email) return json(res, 401, { error: 'Your session expired. Sign in again.' });
+      if (metadata.user_id !== user.id || String(transaction.customer?.email || '').toLowerCase() !== user.email.toLowerCase()) {
+        return json(res, 403, { error: 'This payment does not match the signed-in customer.' });
+      }
+      userId = user.id;
+      customerEmail = user.email;
+      orderClient = userClient;
     }
     if (transaction.currency !== 'NGN' || !Array.isArray(metadata.items) || metadata.items.length < 1 || metadata.items.length > 50) {
       return json(res, 400, { error: 'The verified payment details are invalid.' });
@@ -87,12 +101,19 @@ export default async function handler(req, res) {
       return json(res, 400, { error: 'The verified payment amount does not match this order.' });
     }
 
+    const { data: existingOrder, error: lookupError } = await orderClient
+      .from('orders').select('id,payment_reference,total,status')
+      .eq('payment_reference', reference).maybeSingle();
+    if (lookupError) return json(res, 500, { error: 'Could not check the payment record.' });
+    if (existingOrder) return json(res, 200, { order_id: existingOrder.id, status: existingOrder.status, already_recorded: true });
+
     const orderId = crypto.randomUUID();
-    const { data: inserted, error: insertError } = await supabase.from('orders').insert({
+    const { data: inserted, error: insertError } = await orderClient.from('orders').insert({
       id: orderId,
-      user_id: user.id,
+      user_id: userId,
+      is_guest: isGuestOrder,
       customer_name: delivery.full_name,
-      customer_email: user.email,
+      customer_email: customerEmail,
       total: totalNaira,
       status: 'Paid',
       items,
@@ -108,7 +129,7 @@ export default async function handler(req, res) {
 
     if (insertError) {
       if (insertError.code === '23505') {
-        const { data: duplicate } = await supabase.from('orders').select('id,status')
+        const { data: duplicate } = await orderClient.from('orders').select('id,status')
           .eq('payment_reference', reference).maybeSingle();
         if (duplicate) return json(res, 200, { order_id: duplicate.id, status: duplicate.status, already_recorded: true });
       }
